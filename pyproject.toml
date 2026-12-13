@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "arm-handle"
+version = "0.2.0"
+description = "主臂手柄（RP2040 USB 按键）主机端库"
+requires-python = ">=3.10"
+dependencies = ["pyserial>=3.5"]
+
+[tool.setuptools]
+packages = ["arm_handle"]
