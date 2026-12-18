@@ -1,6 +1,6 @@
 # arm_handler
 
-7 轴遥操作主臂手柄的 Python 库 `arm_handle`，用来读取 7 个按键（F0~F6）、控制按键灯。
+7 轴遥操作主臂手柄的 Python 库 `arm_handle`，用来读取 7 个按键（F0–F6）、控制按键灯。
 
 ## 安装
 
@@ -33,17 +33,17 @@ with Handle() as handle:
 | `buttons` | list[bool] | 每个键当前是否按下 |
 | `changed_at` | float / None | 最近一次按下或松开的时间（`time.monotonic()`） |
 
-列表下标 0~6 对应 F0~F6。
+列表下标 0–6 对应 F0–F6。
 
 `counts` 从程序启动时的 0 开始，手柄重启不清零，断线期间的按键不计入。
 
 ### `set_led(idx, on)`
 
-控制按键灯，`idx` 0~6 对应 F0~F6。
+控制按键灯，`idx` 0–6 对应 F0–F6。
 
 ## 离合示例
 
-F0 按一下切换一次，断线时切回保持：
+F0 按一下切换一次，断线时建议切回保持：
 
 ```python
 follow = False
@@ -70,6 +70,8 @@ sudo cp linux/99-arm-handle.rules /etc/udev/rules.d/
 sudo udevadm control --reload-rules && sudo udevadm trigger
 sudo usermod -aG dialout $USER     # 重新登录后生效
 ```
+
+用 VMware 时，建议把手柄设为总是连接到虚拟机。
 
 ## 测试
 
