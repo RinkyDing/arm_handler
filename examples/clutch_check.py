@@ -1,4 +1,8 @@
-"""200 Hz 循环读取手柄状态，打印离合变化和循环耗时。"""
+"""离合示例：200 Hz 循环读取手柄，打印离合变化和循环耗时。
+
+    python examples/clutch_check.py          只用手柄
+    python examples/clutch_check.py --sim    同时连接 mit_arm_control 模拟后端
+"""
 
 from __future__ import annotations
 
@@ -13,6 +17,24 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 from arm_handle import Handle
 
 PERIOD_S = 0.005
+CLUTCH = 0  # F0
+
+
+class Clutch:
+    """按一下切换一次，断线时切回保持。"""
+
+    def __init__(self, state: dict):
+        self.follow = False
+        self._last = state["counts"][CLUTCH]
+
+    def update(self, state: dict) -> bool:
+        n = state["counts"][CLUTCH]
+        if not state["connected"]:
+            self.follow = False
+        elif (n - self._last) % 2:
+            self.follow = not self.follow
+        self._last = n
+        return self.follow
 
 
 def main() -> None:
@@ -51,7 +73,8 @@ def run(a, every_loop) -> None:
         begin = time.monotonic()
         next_t = last_loop_t = begin
         next_report = begin + 1.0
-        last_epoch = last_connected = None
+        last_connected = last_follow = None
+        clutch = Clutch(handle.get_state())
         loops = slow20 = slow50 = 0
         worst_loop = worst_get = 0.0
         try:
@@ -64,10 +87,11 @@ def run(a, every_loop) -> None:
                 if h["connected"] != last_connected:
                     last_connected = h["connected"]
                     print(f"{now - begin:9.3f}  链路 {'正常' if h['connected'] else '断开'}")
-                if h["clutch_epoch"] != last_epoch:
-                    last_epoch = h["clutch_epoch"]
-                    print(f"{now - begin:9.3f}  离合 -> {h['clutch']:<6} epoch={h['clutch_epoch']}"
-                          f"  原因={h['hold_reason']}")
+                follow = clutch.update(h)
+                if follow != last_follow:
+                    last_follow = follow
+                    print(f"{now - begin:9.3f}  离合 -> {'跟随' if follow else '保持'}")
+                handle.set_led(CLUTCH, follow)
                 every_loop()
 
                 loops += 1
@@ -79,7 +103,7 @@ def run(a, every_loop) -> None:
                 if now >= next_report:
                     print(f"{now - begin:9.3f}  {loops} 圈/s  最慢一圈 {worst_loop * 1000:.1f} ms  "
                           f"get_state 最慢 {worst_get * 1e6:.0f} us  >20ms:{slow20} >50ms:{slow50}  "
-                          f"按下={[i for i, b in enumerate(h['buttons']) if b]}  计数={h['counts']}")
+                          f"按下={[f'F{i}' for i, b in enumerate(h['buttons']) if b]}  计数={h['counts']}")
                     loops = 0
                     worst_loop = worst_get = 0.0
                     next_report += 1.0

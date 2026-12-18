@@ -1,5 +1,3 @@
-"""主臂手柄主机端库：后台线程读串口，get_state() 返回按键和离合状态。"""
-
 from __future__ import annotations
 
 import logging
@@ -12,10 +10,9 @@ log = logging.getLogger("arm_handle")
 USB_VID = 0x2E8A
 USB_MANUFACTURER = "PINE-Lab"
 USB_PRODUCT = "Arm Handle"
-BAUDRATE = 115200                # 不能用 1200，会让板子进引导模式
+BAUDRATE = 115200  # 不能用 1200，会让板子进引导模式
 
 DEFAULT_BUTTONS = 7
-CLUTCH = 0
 
 LINK_TIMEOUT_S = 0.100
 HEARTBEAT_S = 0.100
@@ -23,10 +20,9 @@ READ_TIMEOUT_S = 0.050
 REOPEN_S = 0.5
 MAX_LINE = 256
 
-HOLD_REASONS = ("startup", "button", "timeout", "reboot", "disconnected")
-
 
 def parse_status(line: str) -> tuple[int, str, int, list[int]]:
+    """解析 `S,<seq>,<boot>,<mask>,<c0>,...`，格式错误抛 ValueError。"""
     parts = line.split(",")
     if len(parts) < 5 or parts[0] != "S":
         raise ValueError("字段数不对")
@@ -44,51 +40,8 @@ def parse_status(line: str) -> tuple[int, str, int, list[int]]:
     return seq, boot, mask, counts
 
 
-class ClutchLogic:
-    """离合状态机：按一下切换；断线、超时、重启强制保持，恢复后仍保持。"""
-
-    def __init__(self, now: float):
-        self.clutch = "hold"
-        self.epoch = 0
-        self.changed_at = now
-        self.hold_reason = "startup"
-        self._base: int | None = None
-        self._boot: str | None = None
-
-    def on_status(self, boot: str, clutch_count: int, now: float) -> None:
-        if self._base is None:
-            self._base, self._boot = clutch_count, boot
-            return
-        if boot != self._boot:
-            self._force_hold("reboot", now)
-            self._base, self._boot = clutch_count, boot
-            return
-        delta = (clutch_count - self._base) & 0xFFFF
-        self._base = clutch_count
-        if delta % 2:
-            if self.clutch == "hold":
-                self.clutch = "follow"
-                self.hold_reason = None
-            else:
-                self.clutch = "hold"
-                self.hold_reason = "button"
-            self.epoch += 1
-            self.changed_at = now
-
-    def on_link_lost(self, reason: str, now: float) -> None:
-        self._force_hold(reason, now)
-        self._base = None
-
-    def _force_hold(self, reason: str, now: float) -> None:
-        if self.clutch == "follow":
-            self.clutch = "hold"
-            self.hold_reason = reason
-            self.epoch += 1
-            self.changed_at = now
-
-
 class Handle:
-    """port / serial_number 不填时自动查找手柄。"""
+    """手柄。不指定 port 时自动查找；接了多个手柄时用 serial_number 指定。"""
 
     def __init__(self, port: str | None = None, serial_number: str | None = None):
         self._port = port
@@ -99,20 +52,21 @@ class Handle:
         self._thread: threading.Thread | None = None
         self._ser = None
 
-        now = time.monotonic()
-        self._clutch = ClutchLogic(now)
         self._connected = False
         self._buttons = [False] * DEFAULT_BUTTONS
         self._counts = [0] * DEFAULT_BUTTONS
-        self._last_rx: float | None = None
+        self._changed_at: float | None = None
+        self._last_rx = 0.0
         self._led_mask = 0
         self._led_dirty = False
 
+        self._prev: tuple[str, int, list[int]] | None = None
         self._last_seq: int | None = None
+        self._open_error: str | None = None
 
     def start(self) -> "Handle":
         if self._thread is None:
-            import serial
+            import serial  # 没装 pyserial 时在这里报错
             self._stop.clear()
             self._thread = threading.Thread(target=self._run, name="arm_handle", daemon=True)
             self._thread.start()
@@ -131,30 +85,30 @@ class Handle:
         self.close()
 
     def get_state(self) -> dict:
-        """返回状态快照，不阻塞，不抛异常。"""
+        """返回当前状态，不阻塞。列表下标 0~6 对应 F0~F6。
+
+        connected   是否连接正常
+        counts      每个键累计按下的次数
+        buttons     每个键当前是否按下
+        changed_at  最近一次按下或松开的时间（time.monotonic()），没有则为 None
+        """
         with self._lock:
-            c = self._clutch
             return {
                 "connected": self._connected,
-                "clutch": c.clutch,
-                "clutch_epoch": c.epoch,
-                "clutch_changed_at": c.changed_at,
-                "hold_reason": c.hold_reason,
-                "buttons": list(self._buttons),
                 "counts": list(self._counts),
-                "last_rx": self._last_rx,
+                "buttons": list(self._buttons),
+                "changed_at": self._changed_at,
             }
 
     def set_led(self, idx: int, on: bool) -> None:
-        """功能键 1～6 的灯；离合灯由库控制。"""
-        if not isinstance(idx, int) or idx < 1 or idx >= 32:
-            raise ValueError(f"idx 必须是 1 起的功能键编号，收到 {idx!r}")
+        """控制按键灯，idx 0~6 对应 F0~F6。"""
         with self._lock:
-            if on:
-                self._led_mask |= 1 << idx
-            else:
-                self._led_mask &= ~(1 << idx)
-            self._led_dirty = True
+            if not isinstance(idx, int) or not 0 <= idx < len(self._buttons):
+                raise ValueError(f"idx 必须是 0~{len(self._buttons) - 1} 的按键编号，收到 {idx!r}")
+            mask = self._led_mask | 1 << idx if on else self._led_mask & ~(1 << idx)
+            if mask != self._led_mask:
+                self._led_mask = mask
+                self._led_dirty = True
 
     def _run(self) -> None:
         buf = b""
@@ -186,21 +140,27 @@ class Handle:
                     next_heartbeat = now + HEARTBEAT_S
             except Exception as e:
                 log.warning("手柄串口出错，断开后重连：%s", e)
-                self._drop_connection("disconnected")
+                self._drop_connection()
         self._shutdown()
 
     def _try_open(self):
         import serial
-        port = self._port or self._find_port()
-        if port is None:
-            return None
+        port = self._port
         try:
-            ser = serial.Serial(port, BAUDRATE, timeout=READ_TIMEOUT_S, write_timeout=READ_TIMEOUT_S)
+            port = port or self._find_port()
+            if port is None:
+                return None
+            ser = serial.Serial(port, BAUDRATE, timeout=READ_TIMEOUT_S, write_timeout=READ_TIMEOUT_S,
+                                exclusive=True)  # Linux 默认允许多个程序同时打开同一个串口
             ser.reset_input_buffer()
             ser.write(b"?\n")
         except Exception as e:
-            log.debug("打开 %s 失败：%s", port, e)
+            if str(e) != self._open_error:
+                self._open_error = str(e)
+                log.warning("无法打开(%s), 重试中。请检查是否已被占用", port)
+                log.debug("打开失败的原因：%s", e)
             return None
+        self._open_error = None
         log.info("手柄已打开：%s", port)
         return ser
 
@@ -214,7 +174,7 @@ class Handle:
                 continue
             if p.product == USB_PRODUCT or p.manufacturer == USB_MANUFACTURER:
                 candidates.append(p)
-            elif sys.platform == "win32" and not p.product:
+            elif sys.platform == "win32" and not p.product:  # Windows 读不到产品名
                 candidates.append(p)
         if not candidates:
             return None
@@ -241,9 +201,7 @@ class Handle:
                     log.info("手柄链路正常")
                 self._connected = True
                 self._last_rx = now
-                self._counts = counts
-                self._buttons = [bool(mask >> i & 1) for i in range(len(counts))]
-                self._clutch.on_status(boot, counts[CLUTCH], now)
+                self._update_buttons(boot, mask, counts, now)
         elif line.startswith("I,"):
             log.info("手柄固件：%s", line)
         elif line.startswith("# err"):
@@ -251,20 +209,34 @@ class Handle:
         else:
             log.debug("手柄：%s", line)
 
+    def _update_buttons(self, boot: str, mask: int, counts: list[int], now: float) -> None:
+        prev, self._prev = self._prev, (boot, mask, counts)
+        self._buttons = [bool(mask >> i & 1) for i in range(len(counts))]
+        if len(self._counts) != len(counts):
+            self._counts = [0] * len(counts)
+            prev = None
+        # 刚连上或板子重启过，只记录基准
+        if prev is None or prev[0] != boot:
+            return
+        deltas = [(c - p) & 0xFFFF for c, p in zip(counts, prev[2])]  # u16 回绕
+        self._counts = [t + d for t, d in zip(self._counts, deltas)]
+        if any(deltas) or mask != prev[1]:
+            self._changed_at = now
+
     def _check_timeout(self, now: float) -> None:
         with self._lock:
             if self._connected and now - self._last_rx > LINK_TIMEOUT_S:
                 log.warning("手柄数据超时（%.0f ms 没收到）", (now - self._last_rx) * 1000)
-                self._set_link_lost("timeout", now)
+                self._set_link_lost()
 
-    def _set_link_lost(self, reason: str, now: float) -> None:
+    def _set_link_lost(self) -> None:
         self._connected = False
         self._buttons = [False] * len(self._buttons)
-        self._clutch.on_link_lost(reason, now)
+        self._prev = None
 
     def _send_heartbeat(self) -> None:
         with self._lock:
-            mask = self._led_mask | (1 if self._clutch.clutch == "follow" else 0)
+            mask = self._led_mask
         try:
             self._ser.write(b"L,*,%x\n" % mask)
         except Exception as e:
@@ -274,11 +246,11 @@ class Handle:
             else:
                 raise
 
-    def _drop_connection(self, reason: str) -> None:
+    def _drop_connection(self) -> None:
         ser, self._ser = self._ser, None
         self._last_seq = None
         with self._lock:
-            self._set_link_lost(reason, time.monotonic())
+            self._set_link_lost()
         try:
             ser.close()
         except Exception:
@@ -292,4 +264,4 @@ class Handle:
             self._ser.flush()
         except Exception:
             pass
-        self._drop_connection("disconnected")
+        self._drop_connection()

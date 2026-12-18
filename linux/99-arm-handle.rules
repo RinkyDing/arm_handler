@@ -1,2 +1,2 @@
-# 手柄串口：ModemManager 不探测，dialout 组可读写
+# 屏蔽 ModemManager，允许 dialout 组访问
 SUBSYSTEM=="tty", ATTRS{idVendor}=="2e8a", ENV{ID_MM_DEVICE_IGNORE}="1", MODE="0660", GROUP="dialout"
